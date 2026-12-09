@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>2コマ比較 F1</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eff4fa;color:#182c40;font:16px system-ui,sans-serif}main{max-width:900px;margin:auto;padding:12px}h1{font-size:22px;margin:0 0 8px}p{margin:6px 0 10px}fieldset{margin:8px 0;padding:8px;border:1px solid #b3c4d7;border-radius:9px}select,button{font:inherit;padding:9px;border-radius:8px}button{border:1px solid #aab8c9;background:white;color:#153455}button:disabled{opacity:.48}#shoot{background:#1558a5;color:white;min-height:54px;font-weight:bold}.view{display:grid;gap:8px}video{width:100%;height:100%;aspect-ratio:4/3;object-fit:cover;display:block;background:#182c40;border-radius:9px}#status,#stats{margin:6px 0;overflow-wrap:anywhere}.row{display:flex;gap:6px;flex-wrap:wrap}.panel{min-width:0}.pair{display:grid;grid-template-columns:1fr 1fr;gap:8px}.pair[data-single]{grid-template-columns:1fr}.pair a{display:block}.pair img{width:100%;height:auto;display:block;border-radius:5px}article{margin:10px 0;padding:8px;border:1px solid #c9d8e8;border-radius:9px;background:white}textarea{box-sizing:border-box;width:100%;font:12px monospace}.err{color:#b00030}
+@media (orientation:landscape){.view{grid-template-columns:minmax(0,1fr) 165px;align-items:start}video{width:min(100%,82dvh);height:auto;justify-self:center;object-fit:cover}.panel .row{flex-direction:column}}
+</style></head><body><main>
+<h1>破損写真・2コマ比較 F1</h1>
+<p>撮影のみの検証ページ。写真は送信しません。横向きで、銘板などの文字を画面中央に入れてください。</p>
+<fieldset><label for="mode">撮影方式：</label><select id="mode"><option value="compare">2コマ・画質比較（同じ押下の2枚を表示）</option><option value="current">従来・速度測定（1コマ）</option><option value="speed">2コマ・速度測定（選んだ1枚だけ）</option></select></fieldset>
+<div class="view"><video id="video" autoplay muted playsinline></video>
+<div class="panel"><div class="row"><button id="start">背面カメラを起動</button><button id="shoot" disabled>シャッター</button><button id="stop" disabled>カメラ停止・結果を見る</button></div><div id="status" role="status">カメラ未起動</div><strong id="stats">取り込み済み 0枚</strong></div></div>
+<section id="results" hidden><h2>撮影結果</h2><p>写真をタップすると保存サイズで開きます。画像中央の文字・傷と、全体の構図を比べてください。</p>
+<textarea id="report" rows="8" aria-label="F1診断結果" readonly></textarea><div class="row"><button id="copy">診断結果をコピー</button><button id="clear">結果をクリア</button></div><div id="cards"></div></section>
+</main><script src="../camera-preview/camera-controller.js?v=19"></script><script>
+(() => {
+'use strict';
+// DAMAGE-FRAME-COMPARE-F1 — no upload, no application auth.
+const $=id=>document.getElementById(id),v=$('video'),camera=new WorksCameraController({videos:{damage:v}});
+const sleepLimit=75, maxShots=50;
+let queue=[], log=[], busy=false, starting=false, downs=0, clicks=0, downAt=null;
+const label={current:'従来',compare:'2コマ画質比較',speed:'2コマ速度測定'};
+function say(t,err=false){$('status').textContent=t;$('status').classList.toggle('err',err);}
+function ready(){return camera.isLive('damage')&&v.readyState>=2&&v.videoWidth>=v.videoHeight&&v.videoHeight>0&&matchMedia('(orientation: landscape)').matches;}
+function refresh(){
+  const live=camera.isLive('damage');
+  $('start').disabled=live||busy||starting;
+  $('stop').disabled=!live||busy||starting;
+  $('shoot').disabled=!ready()||busy||starting||queue.length>=maxShots;
+  $('mode').disabled=live||busy||starting;
+  $('stats').textContent='取り込み済み '+queue.length+'枚';
+}
+function snapshot(){
+  if(!ready())throw Error('横向きで映像が安定してから撮影してください。');
+  const {sx,sy,sw,sh}=camera.crop(v.videoWidth,v.videoHeight,'damage');
+  const canvas=document.createElement('canvas'),scale=Math.min(1,2400/Math.max(sw,sh));
+  canvas.width=Math.max(1,Math.round(sw*scale)); canvas.height=Math.max(1,Math.round(sh*scale));
+  try{canvas.getContext('2d',{alpha:false}).drawImage(v,sx,sy,sw,sh,0,0,canvas.width,canvas.height);}
+  catch(e){release(canvas);throw e;}
+  return canvas;
+}
+function release(canvas){if(canvas)canvas.width=canvas.height=0;}
+function jpeg(c){return new Promise((res,rej)=>c.toBlob(b=>b?res(b):rej(Error('画像の取り込みに失敗しました。')),'image/jpeg',.95));}
+function nextFrame(video,ms){
+  if(typeof video.requestVideoFrameCallback!=='function')return Promise.resolve(false);
+  return new Promise(resolve=>{
+    let callback=null, done=false;
+    const start=video.currentTime;
+    const finish=ok=>{if(done)return;done=true;clearTimeout(timer);if(callback!==null&&typeof video.cancelVideoFrameCallback==='function')video.cancelVideoFrameCallback(callback);resolve(ok);};
+    const timer=setTimeout(()=>finish(false),ms);
+    const attempt=(_now,metadata)=>{
+      callback=null;
+      if(done)return;
+      if(!Number.isFinite(metadata?.mediaTime)||Math.abs(metadata.mediaTime-start)>.002)finish(true);
+      else callback=video.requestVideoFrameCallback(attempt);
+    };
+    try{callback=video.requestVideoFrameCallback(attempt);}catch(_){finish(false);}
+  });
+}
+function signature(src){
+  const t=document.createElement('canvas');t.width=160;t.height=120;
+  try{
+    const ctx=t.getContext('2d',{willReadFrequently:true});
+    ctx.drawImage(src,src.width*.20,src.height*.20,src.width*.60,src.height*.60,0,0,t.width,t.height);
+    const d=ctx.getImageData(0,0,t.width,t.height).data, gray=new Uint8Array(t.width*t.height);
+    for(let i=0;i<gray.length;i++)gray[i]=(d[4*i]*77+d[4*i+1]*150+d[4*i+2]*29)>>8;
+    let e=0;
+    for(let y=1;y<119;y++)for(let x=1;x<159;x++){
+      const i=y*160+x,dx=gray[i+1]-gray[i-1],dy=gray[i+160]-gray[i-160];
+      e+=dx*dx+dy*dy;
+    }
+    return {gray,score:e/(118*158)};
+  }finally{release(t);}
+}
+function selectFrame(a,b){
+  let movement=0;
+  for(let i=0;i<a.gray.length;i++)movement+=Math.abs(a.gray[i]-b.gray[i]);
+  movement/=a.gray.length;
+  const better=movement<=10&&b.score>Math.max(a.score*1.12,a.score+4);
+  return {better,movement};
+}
+function exportLog(){
+  $('report').value=['2コマ比較 F1','押下検知='+downs+' click='+clicks+' 取込み='+queue.length,...log].join('\n');
+}
+function render(){
+  exportLog();
+  const box=$('cards');box.replaceChildren();
+  queue.forEach((shot,i)=>{
+    const card=document.createElement('article'),h=document.createElement('strong'),pair=document.createElement('div');
+    h.textContent='写真 '+(i+1)+' ｜ '+shot.detail;card.append(h);
+    pair.className='pair';if(!shot.original)pair.dataset.single='';
+    function img(name,url){
+      const wrap=document.createElement('div'),label=document.createElement('div'),a=document.createElement('a'),p=document.createElement('img');
+      label.textContent=name;a.href=url;a.target='_blank';a.rel='noopener';p.alt=name;p.src=url;p.loading='lazy';
+      a.append(p);wrap.append(label,a);pair.append(wrap);
+    }
+    if(shot.original)img('押下時の写真',shot.original);
+    img(shot.original?'選んだ写真':'取り込んだ写真',shot.url);
+    card.append(pair);box.append(card);
+  });
+}
+$('start').onclick=async()=>{
+  starting=true;refresh();say('背面カメラ起動中…');$('results').hidden=true;
+  try{await camera.start('damage');say(ready()?'撮影できます。':'端末を横向きにしてください。');}
+  catch(e){say('カメラを起動できません：'+e.message,true);}
+  finally{starting=false;refresh();}
+};
+$('stop').onclick=()=>{camera.stop();say('カメラ停止');refresh();$('results').hidden=false;render();};
+$('shoot').addEventListener('pointerdown',()=>{downs++;downAt=performance.now();},{passive:true});
+$('shoot').onclick=async()=>{
+  const click=++clicks,t=performance.now(),pressed=downAt??t,mode=$('mode').value;
+  downAt=null;
+  if(!ready()||busy||queue.length>=maxShots){log.push('#'+click+' 受付なし');return;}
+  busy=true;refresh();say('取り込み中');
+  let a=null,b=null; const generation=camera.generation;
+  try{
+    a=snapshot();let pick=a, got=false, delta=null, scoreA=null, scoreB=null, wait=0;
+    if(mode!=='current'){
+      const waitStart=performance.now();
+      const renewed=await nextFrame(v,sleepLimit);
+      wait=performance.now()-waitStart;
+      if(renewed&&ready()&&camera.generation===generation){
+        try{
+          b=snapshot();got=true;
+          const sa=signature(a),sb=signature(b),p=selectFrame(sa,sb);
+          scoreA=sa.score;scoreB=sb.score;delta=p.movement;
+          if(p.better)pick=b;
+        }catch(_){pick=a;}
+      }
+    }
+    const main=await jpeg(pick);
+    const ref=mode==='compare'?(pick===a?main:await jpeg(a)):null;
+    if(camera.generation!==generation)return;
+    const record='採用：'+(pick===a?'押下時':'直後')+' ／ '+pick.width+'x'+pick.height;
+    const u=URL.createObjectURL(main);
+    queue.push({url:u,original:ref?(ref===main?u:URL.createObjectURL(ref)):null,detail:record});
+    $('stats').textContent='取り込み済み '+queue.length+'枚';
+    const count=performance.now();
+    log.push('#'+click+' '+label[mode]+' '+record+' ／ '+(mode==='current'?'比較なし':got?'2コマ目あり':'2コマ目なし')+' ／ 押下→枚数 '+Math.round(count-pressed)+'ms ／ 取込み '+Math.round(count-t)+'ms ／ フレーム待ち '+Math.round(wait)+'ms'+(scoreA==null?'':' ／ スコア '+scoreA.toFixed(1)+' → '+scoreB.toFixed(1)+' ／ 画面差 '+delta.toFixed(1)));
+    say('取り込み済み。続けて撮影できます。');
+  }catch(e){log.push('#'+click+' 取り込み失敗');say(e.message,true);}
+  finally{release(a);release(b);busy=false;refresh();}
+};
+$('copy').onclick=async()=>{
+  exportLog();const t=$('report');
+  try{await navigator.clipboard.writeText(t.value);say('コピーしました。');}
+  catch(_){t.focus();t.select();say('選択した診断結果をコピーしてください。');}
+};
+$('clear').onclick=()=>{
+  if(busy)return;
+  for(const p of queue){URL.revokeObjectURL(p.url);if(p.original&&p.original!==p.url)URL.revokeObjectURL(p.original);}
+  queue=[];log=[];downs=0;clicks=0;refresh();render();
+};
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&camera.isLive('damage')){$('stop').onclick();}});
+v.addEventListener('resize',refresh);v.addEventListener('loadeddata',refresh);
+window.addEventListener('resize',refresh);window.addEventListener('pagehide',()=>camera.stop());refresh();
+})();
+</script></body></html>

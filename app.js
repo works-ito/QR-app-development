@@ -60,10 +60,14 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
     const RECENT_WORK_BLOCK_MS = 5 * 60 * 1000;
     const DATA_REFRESH_MINUTES = 15;
     const AUTO_RELOAD_MINUTES = 30;
-    const APP_VERSION_CHECK_MS = 10 * 1000;
+    const APP_VERSION_CHECK_MS = 60 * 1000;
+    const APP_BUILD_VERSION = "2026.12.30.1-development";
     let inventoryRefreshTimer = null;
     let appVersionCheckTimer = null;
-    let currentAppVersion = null;
+    let latestAppVersion = "";
+    let dismissedAppVersion = "";
+    let appVersionCheckInFlight = false;
+    let lastAppVersionCheckAt = -Infinity;
     let pendingAutoReload = false;
     let lastHiddenTime = null;
     const animatedDotsTimers = new Map();
@@ -562,6 +566,7 @@ const PREVIOUS_SETTINGS_STORAGE_KEY =
       updateReceptionStatus();
       updateSummary();
       updateHeaderBackButton(stepName);
+      renderAppUpdateNotice();
 
       window.scrollTo({
         top:0,
@@ -6076,6 +6081,7 @@ window.addEventListener("online", scheduleClientMetrics_);
 
       } finally {
         appInitialDataLoading = false;
+        renderAppUpdateNotice();
       }
     }
 
@@ -6605,14 +6611,25 @@ function canRefreshInventoryAutomatically() {
 }
 
 function isAutomaticReloadSafe() {
+  const reception = document.getElementById("receptionStep");
   const postSendArea = document.getElementById("wizardPostSendArea");
 
   return (
+    wizardState.currentStep === "reception" &&
+    Boolean(reception && reception.classList.contains("isActive")) &&
+    !document.querySelector("dialog[open], [aria-modal='true']:not([hidden])") &&
+    !appInitialDataLoading &&
     !wizardSendBusy &&
+    !wizardSendResultUnknown &&
     !wizardPostSendBusy &&
+    !quantityInspectionBusy &&
+    !scannerRunning &&
     !scannerBusy &&
     scannedEntries.length === 0 &&
     quantityInspectionSelections.length === 0 &&
+    !pendingWizardQuantityRecord &&
+    !wizardIrregularRecord &&
+    !wizardPostSendContext &&
     wizardSelectedPhotos.length === 0 &&
     !wizardPendingPhotoSave &&
     !(postSendArea && postSendArea.hidden === false)
@@ -6624,6 +6641,130 @@ function reloadAppWithCacheBust() {
   url.searchParams.set("v", String(Date.now()));
   window.location.replace(url.toString());
 }
+
+function renderAppUpdateNotice() {
+  let notice = document.getElementById("appUpdateNotice");
+  const reception = document.getElementById("receptionStep");
+  const show = latestAppVersion &&
+    latestAppVersion !== APP_BUILD_VERSION &&
+    latestAppVersion !== dismissedAppVersion &&
+    isAutomaticReloadSafe();
+
+  if (!show || !reception) {
+    if (notice) notice.hidden = true;
+    return;
+  }
+
+  if (!notice) {
+    notice = document.createElement("section");
+    notice.id = "appUpdateNotice";
+    notice.setAttribute("aria-label", "アプリの更新");
+    notice.style.cssText = "margin:0 0 16px;padding:14px;border:1px solid #d7aa36;border-radius:10px;background:#fff7df;color:#332700;";
+    const message = document.createElement("p");
+    message.setAttribute("role", "status");
+    message.style.cssText = "margin:0 0 10px;font-weight:700;line-height:1.5;";
+    message.textContent = "新しいバージョンがあります。アップデートしてください。";
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex;gap:8px;flex-wrap:wrap;";
+
+    const update = document.createElement("button");
+    update.type = "button";
+    update.textContent = "今すぐ更新";
+    update.style.cssText = "flex:1;min-width:120px;min-height:44px;border:0;border-radius:8px;background:#1764b0;color:#fff;font-weight:700;font-size:16px;";
+    update.addEventListener("click", function() {
+      if (!isAutomaticReloadSafe()) {
+        renderAppUpdateNotice();
+        return;
+      }
+      update.disabled = true;
+      reloadAppWithCacheBust();
+    });
+
+    const later = document.createElement("button");
+    later.type = "button";
+    later.textContent = "あとで";
+    later.style.cssText = "min-width:84px;min-height:44px;border:1px solid #b5b5b5;border-radius:8px;background:#fff;color:#333;font-size:16px;";
+    later.addEventListener("click", function() {
+      dismissedAppVersion = latestAppVersion;
+      notice.hidden = true;
+    });
+
+    actions.append(update, later);
+    notice.append(message, actions);
+    reception.prepend(notice);
+  }
+
+  notice.hidden = false;
+}
+
+/* GitHub Pagesの静的JSONのみ確認。GAS/在庫登録には通信しない。 */
+async function checkAppVersion() {
+  if (document.visibilityState === "hidden" || appVersionCheckInFlight ||
+      Date.now() - lastAppVersionCheckAt < 3000) {
+    renderAppUpdateNotice();
+    return;
+  }
+  appVersionCheckInFlight = true;
+  lastAppVersionCheckAt = Date.now();
+  let timeout;
+  try {
+    const controller = new AbortController();
+    timeout = setTimeout(function() { controller.abort(); }, 5000);
+    const response = await fetch("./version.json?t=" + Date.now(), {
+      cache: "no-store",
+      signal: controller.signal
+    });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const data = await response.json();
+    const version = typeof data.version === "string" ? data.version.trim() : "";
+    if (!version || version.length > 120) throw new Error("versionが不正です");
+
+    if (latestAppVersion !== version) dismissedAppVersion = "";
+    latestAppVersion = version;
+    renderAppUpdateNotice();
+
+    // 長時間離席後の従来の再読込は、最新版で安全な場合だけ維持する。
+    // 新版がある場合は自動更新せず、本人が更新ボタンを押すまで待つ。
+    if (pendingAutoReload && version === APP_BUILD_VERSION && isAutomaticReloadSafe()) {
+      pendingAutoReload = false;
+      reloadAppWithCacheBust();
+    }
+  } catch (error) {
+    // オフラインでも既存の在庫アプリを止めない。
+    console.warn("アプリ更新確認失敗", error);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+    appVersionCheckInFlight = false;
+  }
+}
+
+function startAppVersionCheckTimer() {
+  if (appVersionCheckTimer) clearInterval(appVersionCheckTimer);
+  void checkAppVersion();
+  appVersionCheckTimer = setInterval(checkAppVersion, APP_VERSION_CHECK_MS);
+}
+
+document.addEventListener("visibilitychange", function() {
+  if (document.visibilityState === "hidden") {
+    lastHiddenTime = Date.now();
+    return;
+  }
+  if (document.visibilityState !== "visible") return;
+  const elapsed = lastHiddenTime === null ? 0 : Date.now() - lastHiddenTime;
+  lastHiddenTime = null;
+  dismissedAppVersion = "";
+  if (elapsed >= AUTO_RELOAD_MINUTES * 60 * 1000) pendingAutoReload = true;
+  renderAppUpdateNotice();
+  void checkAppVersion();
+});
+
+window.addEventListener("pageshow", function(event) {
+  if (event.persisted) {
+    dismissedAppVersion = "";
+    renderAppUpdateNotice();
+    void checkAppVersion();
+  }
+});
 
 async function runScheduledInventoryRefresh() {
   if (!canRefreshInventoryAutomatically()) {
@@ -6656,79 +6797,6 @@ function startInventoryRefreshTimer() {
   );
 }
 
-async function checkAppVersion() {
-  try {
-    const response = await fetch(
-      "./version.json?t=" + Date.now(),
-      {cache:"no-store"}
-    );
-
-    if (!response.ok) {
-      throw new Error("HTTP " + response.status);
-    }
-
-    const data = await response.json();
-    const version = String(data.version || "").trim();
-
-    if (!version) {
-      throw new Error("versionが空です");
-    }
-
-    if (currentAppVersion === null) {
-      currentAppVersion = version;
-      return;
-    }
-
-    if (version !== currentAppVersion) {
-      currentAppVersion = version;
-      pendingAutoReload = true;
-    }
-
-    if (pendingAutoReload && isAutomaticReloadSafe()) {
-      pendingAutoReload = false;
-      reloadAppWithCacheBust();
-    }
-  } catch (error) {
-    console.warn("アプリ更新確認失敗", error);
-  }
-}
-
-function startAppVersionCheckTimer() {
-  if (appVersionCheckTimer) {
-    clearInterval(appVersionCheckTimer);
-  }
-
-  void checkAppVersion();
-  appVersionCheckTimer = setInterval(
-    checkAppVersion,
-    APP_VERSION_CHECK_MS
-  );
-}
-
-document.addEventListener("visibilitychange", function() {
-  if (document.visibilityState === "hidden") {
-    lastHiddenTime = Date.now();
-    return;
-  }
-
-  if (document.visibilityState !== "visible" || !lastHiddenTime) {
-    return;
-  }
-
-  const elapsed = Date.now() - lastHiddenTime;
-  lastHiddenTime = null;
-
-  if (elapsed < AUTO_RELOAD_MINUTES * 60 * 1000) {
-    return;
-  }
-
-  if (isAutomaticReloadSafe()) {
-    reloadAppWithCacheBust();
-    return;
-  }
-
-  pendingAutoReload = true;
-});
 
 renderButtons();
 resetWizard();
